@@ -5,6 +5,7 @@ import csv
 import time
 import copy
 import argparse
+import socket
 
 import cv2 as cv
 
@@ -105,6 +106,10 @@ def main():
         labels = csv.reader(f)
         labels = [row for row in labels]
 
+    # TCP connection
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client.connect(('127.0.0.1', 5000))
+
     while True:
         start_time = time.time()
 
@@ -131,6 +136,9 @@ def main():
 
             if current_gesture != previous_gesture:
                 print(current_gesture, flush=True)
+
+                client.sendall((current_gesture + '\n').encode('utf-8'))
+
                 previous_gesture = current_gesture
 
             # 検出結果可視化 ###################################################
@@ -164,6 +172,7 @@ def main():
 
     cap.release()
     cv.destroyAllWindows()
+    client.close()
 
 if __name__ == '__main__':
     main()
