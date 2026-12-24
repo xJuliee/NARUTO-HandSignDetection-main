@@ -10,12 +10,15 @@ import re
 import sys
 import time
 
+from jutsu_drawings import JUTSU_DRAWINGS
+
 LABELS = frozenset(
     "ox bear ram horse monkey rat dragon serpent bird hare tiger dog".split()
-)
+) | JUTSU_DRAWINGS.keys()
 DEFAULT_DIRECTORY = Path(__file__).resolve().parent / "dry_run_outline"
 ORIGIN_TOLERANCE_MM = 0.2
 POSITION = re.compile(r"(MPos|WPos):(-?[0-9.]+),(-?[0-9.]+),(-?[0-9.]+)")
+LIMIT_STATE = re.compile(r"(?:[,|])Lim:([01]{3})(?=[,|>])")
 
 
 def select_gcode(label, directory=DEFAULT_DIRECTORY):
@@ -23,7 +26,8 @@ def select_gcode(label, directory=DEFAULT_DIRECTORY):
     name = label.strip().lower()
     if name not in LABELS:
         raise ValueError(f"Unknown recognition label: {label!r}")
-    source = Path(directory) / f"{name}.gcode"
+    filename = JUTSU_DRAWINGS.get(name, name)
+    source = Path(directory) / f"{filename}.gcode"
     if not source.is_file():
         raise FileNotFoundError(f"G-code not found: {source}")
     return source
@@ -58,12 +62,15 @@ class Plotter:
         self.origin = None
         self.position_scale = 1.0
 
-    def _read(self):
+    def _read(self, *, allow_alarm_status=False):
         reply = self.port.readline().decode("ascii", errors="replace").strip()
         if reply.startswith("Grbl "):
             self.origin = None
             raise RuntimeError("GRBL restarted. Establish the drawing origin again.")
-        if reply.lower().startswith(("error", "alarm", "<alarm")):
+        alarm_status = reply.lower().startswith("<alarm")
+        if reply.lower().startswith(("error", "alarm")) or (
+            alarm_status and not allow_alarm_status
+        ):
             self.origin = None
             raise RuntimeError(f"GRBL: {reply}")
         return reply
@@ -100,8 +107,28 @@ class Plotter:
             time.sleep(0.1)
         raise TimeoutError("GRBL did not report Idle")
 
-    def establish_origin(self, home_origin=None):
-        """Set today's origin here, or home then move to a tested machine XY."""
+    def _require_clear_xy_limits(self):
+        """Check the logical ZYX limit mask before running the XY homing cycle."""
+        self.port.write(b"?")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            reply = self._read(allow_alarm_status=True)
+            if not reply.startswith("<"):
+                continue
+            if not reply.startswith(("<Idle", "<Alarm")):
+                raise RuntimeError(f"Unexpected GRBL state before homing: {reply}")
+            limits = LIMIT_STATE.search(reply)
+            if limits is None:
+                raise RuntimeError("Missing Lim: in GRBL status. Check $10=19.")
+            if limits[1][-2:] != "00":
+                raise RuntimeError(f"Release both XY limit inputs before homing: {reply}")
+            return
+        raise TimeoutError("No GRBL status before homing")
+
+    def establish_origin(self, home_origin=None, *, home_here=False):
+        """Set work XY zero here, at the homing pull-off, or at a machine point."""
+        if home_here and home_origin is not None:
+            raise ValueError("Choose either the homing pull-off or a machine point")
         self.origin = None
         settings = self._command("$$")
         match = next((re.match(r"\$13=([01])\b", row) for row in settings
@@ -114,6 +141,16 @@ class Plotter:
             if not all(map(math.isfinite, (x, y))):
                 raise ValueError("Machine origin must contain two finite numbers")
             self._command("$H", timeout=180)
+        elif home_here:
+            self._require_clear_xy_limits()
+            try:
+                self._command("$H", timeout=180)
+            except (Exception, KeyboardInterrupt):
+                try:
+                    self.port.write(b"\x18")  # Reset aborts a running GRBL 0.9i homing cycle.
+                except OSError:
+                    pass
+                raise
         position = self._idle_position(timeout=3)
         if "MPos" not in position:
             raise RuntimeError("GRBL did not report MPos. Check the $10 status mask.")
@@ -126,9 +163,9 @@ class Plotter:
                 raise RuntimeError("GRBL did not reach the configured machine position")
         self._command("G92 X0 Y0")
         self.origin = position["MPos"]
-        self.check_origin()
+        self.check_origin(require_work=home_here)
 
-    def check_origin(self):
+    def check_origin(self, *, require_work=False):
         if self.origin is None:
             raise RuntimeError("Drawing origin has not been established")
         position = self._idle_position()
@@ -137,6 +174,7 @@ class Plotter:
         if (
             machine is None
             or math.dist(machine, self.origin) > ORIGIN_TOLERANCE_MM
+            or (require_work and work is None)
             or (work is not None and math.dist(work, (0.0, 0.0)) > ORIGIN_TOLERANCE_MM)
         ):
             self.origin = None

@@ -5,9 +5,18 @@ import time
 
 from drawing_automation import Plotter
 
+# GRBL 0.9i grbl-servo reports the logical limit mask, ordered ZYX.
 LIMIT_STATE = re.compile(r"(?:^|[,|])Lim:([01]{3})(?=[,|>])")
 SETTING = re.compile(r"^\$(\d+)=(-?\d+(?:\.\d+)?)")
 CHECK_SETTINGS = (5, 10, 22, 23, 24, 25, 27, 130)
+
+
+class HomingPlotter(Plotter):
+    def _read(self):
+        response = super()._read()
+        if response.startswith("[HXdiag:"):
+            print(response, flush=True)
+        return response
 
 
 def read_settings(plotter):
@@ -40,7 +49,7 @@ def require_x_home_settings(settings, status):
     pins = LIMIT_STATE.search(status)
     if pins is None:
         raise RuntimeError("Lim: is missing from the status report. Check $10=19.")
-    if pins[1][-1] != "1":
+    if pins[1][-1] != "0":
         raise RuntimeError("The -X switch is active. Start with it released.")
     if not status.startswith(("<Idle", "<Alarm")):
         raise RuntimeError(f"Unexpected GRBL state before homing: {status}")
@@ -61,21 +70,27 @@ def verify_switch(port):
         if pins is None:
             raise RuntimeError("Lim: is missing from the status report. Check $10=19.")
         samples.append(pins[1][-1])
-    if samples != ["1", "0", "1"]:
-        raise RuntimeError(f"-X check failed: X sequence was {' -> '.join(samples)}; expected 1 -> 0 -> 1.")
+    if samples != ["0", "1", "0"]:
+        raise RuntimeError(f"-X check failed: X sequence was {' -> '.join(samples)}; expected 0 -> 1 -> 0.")
     print("-X input check passed (no motion commands sent).")
 
 
 def home_x(port):
     """Run $H on verified X-only firmware. Zero only work X after pull-off."""
-    plotter = Plotter(port)
-    require_x_home_settings(read_settings(plotter), read_status(port))
+    plotter = HomingPlotter(port)
+    settings = read_settings(plotter)
+    status = read_status(port)
+    print("Homing settings:",
+          " ".join(f"${number}={settings[number]:g}" for number in CHECK_SETTINGS
+                   if number in settings), flush=True)
+    print(f"Before homing: {status}", flush=True)
+    require_x_home_settings(settings, status)
     try:
         plotter._command("$H", timeout=180)
         plotter._idle_position(timeout=5)
         status = read_status(port)
         pins = LIMIT_STATE.search(status)
-        if not status.startswith("<Idle") or pins is None or pins[1][-1] != "1":
+        if not status.startswith("<Idle") or pins is None or pins[1][-1] != "0":
             raise RuntimeError(f"-X switch did not release after homing: {status}")
         plotter._command("G21", timeout=5)
         plotter._command("G92 X0", timeout=5)

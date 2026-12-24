@@ -2,10 +2,14 @@
 import argparse
 import socket
 
+from jutsu_drawings import JUTSU_DRAWINGS
+
 
 def send_shape(result, host, port=8765):
     label = result.strip().lower()
-    if not label or len(label) > 32 or not label.isascii() or not label.isalpha():
+    if label not in JUTSU_DRAWINGS and (
+        not label or len(label) > 32 or not label.isascii() or not label.isalpha()
+    ):
         raise ValueError(f"Invalid recognition label: {result!r}")
     with socket.create_connection((host, port), timeout=5) as connection:
         connection.sendall((label + "\n").encode("ascii"))
